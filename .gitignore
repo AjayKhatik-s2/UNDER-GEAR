@@ -1,0 +1,52 @@
+# Model weights
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+*.engine
+weights/
+
+# Videos, datasets and archives
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.m4v
+*.zip
+*.tgz
+*.tar.gz
+dataset*/
+
+# Generated results
+output/
+outputs/
+/validation/
+class_check*/
+*.log
+logs/
+
+# Secrets and private configuration
+.env
+.env.*
+*.pem
+*.key
+*credentials*.json
+*service-account*.json
+*service_account*.json
+*.local.yaml
+.claude/
+
+# Python, editors, temporary files
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.tmp
+*.part.mp4
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

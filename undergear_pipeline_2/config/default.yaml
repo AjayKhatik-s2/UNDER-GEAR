@@ -1,0 +1,48 @@
+# UnderGear Pipeline 2 defaults. Other config files only need the values they change.
+train_id: TRAIN_001
+output_dir: output
+min_free_gb: 5
+edge_margin_px: 6
+
+# Classes the model may confuse on ONE physical object. Such a track keeps one identity,
+# and its class is decided by a confidence-weighted vote.
+swap_groups:
+  - [small_spring, occulated_spring]
+
+detector:
+  backend: rfdetr          # replay = read detections from a JSON file instead of a model
+  variant: auto            # auto, or e.g. RFDETRSmall
+  device: cuda             # cuda | cuda:N | auto | cpu
+  allow_cpu_fallback: false
+  batch_size: 8
+  resolution: null         # null = the checkpoint's native size
+  precision: fp32
+  antialias: false         # compare both with scripts/verify_classes.py --antialias
+  score_floor: 0.2         # cached floor; class thresholds can change without new inference
+  nms_iou: 0.6
+  nms_containment: 0.85
+  wheel_class: wheel
+  # Raw model class ID -> name. The checkpoint stores no names.
+  # VERIFY on GCP with scripts/verify_classes.py before a full run.
+  classes:
+    1: {name: axel_box, threshold: 0.5, color: [0, 200, 255], slots: [[-0.12, 0.12], [0.88, 1.12]]}
+    2: {name: big_spring, threshold: 0.5, color: [80, 220, 80], slots: [[0.25, 0.75]]}
+    3: {name: small_spring, threshold: 0.5, color: [255, 160, 60], slots: [[-0.22, 0.25], [0.75, 1.22]]}
+    4: {name: occulated_spring, threshold: 0.4, color: [220, 90, 220], slots: [[-0.25, 1.25]]}
+    5: {name: wheel, threshold: 0.35, color: [60, 60, 255], slots: [[-0.12, 0.12], [0.88, 1.12]]}
+
+video_processing:
+  stride: 1                # >1 risks identity swaps on fast trains
+  allow_risky_stride: false
+  chunk_frames: 500        # detection checkpoint interval
+  prefetch_frames: 24
+  max_decode_failures: 60
+
+wheel_tracking: {min_hits: 3, max_age_s: 0.25}
+component_tracking: {min_hits: 4, max_age_s: 0.25}
+
+bogie:
+  view: side               # side | four_wheel
+  min_spacing: 1.6         # axle spacing divided by wheel-box width
+  max_spacing: 4.2
+  expected_spacing: null   # set when known; otherwise it is learned from repeated pairs

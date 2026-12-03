@@ -1,0 +1,15 @@
+# GCP GPU instance, Linux x86_64, Python 3.10 to 3.12, CUDA 12.6 build of PyTorch.
+--extra-index-url https://download.pytorch.org/whl/cu126
+torch==2.7.1+cu126
+torchvision==0.22.1+cu126
+rfdetr==1.12.1
+numpy==2.2.6
+scipy==1.15.3
+opencv-python-headless==4.11.0.86
+pydantic==2.13.5
+PyYAML==6.0.3
+pillow==12.2.0
+reportlab==4.5.1
+pypdf==6.14.2
+psutil==7.2.2
+pytest==9.1.1
