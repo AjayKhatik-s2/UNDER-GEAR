@@ -57,15 +57,28 @@ def gate(state: dict, stage: str, identity: str) -> str | None:
     return None
 
 
-def review(state: dict, stage: str, identity: str, approve: str | None, reject: str | None, manual: int | None) -> dict:
-    """Record a person's verdict on a stage that is waiting for it."""
+def review(state: dict, stage: str, identity: str, approve: str | None, reject: str | None, manual: int | None,
+           mapping: dict | None = None, now: str | None = None) -> dict:
+    """Record a person's verdict on a stage that is waiting for it. The stage's own results are kept unchanged."""
+    need((approve is None) != (reject is None), "give exactly one of --approve or --reject")
+    verdict = (approve if reject is None else reject).strip()
+    need(verdict, "--approve and --reject need a short description of what was checked")
     r = state.get(stage)
     if stage not in REVIEWED or not r or r["status"] != "NEEDS_REVIEW":
         raise Fail(f"stage '{stage}' is not waiting for review")
     need(r["identity"] == identity, "video, checkpoint, class mapping or model setting changed since this stage ran; run it again")
-    if stage == "full" and approve:
+    extra = {}
+    if stage == "classes" and approve is not None:
+        need(mapping == EXPECTED_CLASSES, f"config class mapping is {mapping}, expected {EXPECTED_CLASSES}; not approved")
+        res = r.get("result") or {}
+        need(res.get("statistics"), "the class check holds no detection statistics; run the classes stage again")
+        need(not res.get("classes_never_detected"),
+             f"classes never detected, so their sheets cannot have been checked: {res.get('classes_never_detected')}")
+        extra["approved_class_mapping"] = {str(k): v for k, v in sorted(mapping.items())}
+    if stage == "full" and approve is not None:
         need(manual is not None, "approving 'full' needs --manual-bogies N, counted by eye in the original video")
-    return {**r, "status": "FAIL" if reject else "PASS", "review": reject or approve, "manual_bogies": manual}
+    return {**r, **extra, "status": "FAIL" if reject is not None else "PASS", "review": verdict,
+            "reviewed_at": now or datetime.now(timezone.utc).isoformat(timespec="seconds"), "manual_bogies": manual}
 
 
 # ------------------------------------------------------------------ stages
@@ -438,8 +451,9 @@ def main(argv=None) -> int:
     try:
         blocked = gate(state, a.stage, identity)
         need(not blocked, blocked)
-        if a.approve or a.reject:
-            state[a.stage] = review(state, a.stage, identity, a.approve, a.reject, a.manual_bogies)
+        if a.approve is not None or a.reject is not None:
+            state[a.stage] = review(state, a.stage, identity, a.approve, a.reject, a.manual_bogies,
+                                    {k: c.name for k, c in d.classes.items()}, now)
             write_json(store, state)
             publish(identity)
             print(f"{a.stage}: {state[a.stage]['status']}")

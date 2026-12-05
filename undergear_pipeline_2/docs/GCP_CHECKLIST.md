@@ -49,7 +49,9 @@ To adopt it, set `detector.antialias: true` in `config/gcp_gpu.yaml` and start a
 ```bash
 $V classes --video $VIDEO --approve "all five sheets correct"     # or --reject "raw ID 3 shows ..."
 ```
-If the mapping is wrong or unclear, reject it and go no further.
+If the mapping is wrong or unclear, reject it and go no further. Approval is refused unless the stage is waiting for
+review with the same video, checkpoint and settings, the configured mapping is exactly the one above, and every class has
+detections. The stage's statistics are kept; the approved mapping, your note and `reviewed_at` (UTC) are added.
 
 ### [ ] 4. Inference benchmark
 ```bash

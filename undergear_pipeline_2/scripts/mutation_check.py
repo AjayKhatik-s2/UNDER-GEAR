@@ -29,6 +29,8 @@ MUTANTS = [  # file, original text, broken text
     ("detection/checkpoint.py", "if expected.numel() == 0 and same_tensor(held, expected):", "if True:"),
     ("detection/checkpoint.py", ".items() if k in loaded and same_tensor(loaded[k], v)}", ".items()}"),
     ("detection/rfdetr_detector.py", 'if requested == "auto" or allow_cpu:', "if True:"),
+    ("scripts/validate_gcp.py", "need(mapping == EXPECTED_CLASSES,", "need(True,"),
+    ("scripts/validate_gcp.py", 'need(res.get("statistics"),', "need(True,"),
 ]
 
 
