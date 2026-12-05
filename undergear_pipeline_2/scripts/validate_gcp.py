@@ -187,13 +187,144 @@ def do_classes(a, cfg, work) -> dict:
             "review_question": "Does every contact sheet show the part in its title? A class without detections stays unproven."}
 
 
+STABLE_SPREAD = 0.01   # detections may differ by at most 1 % between identical passes
+SAME_OBJECT_IOU = 0.5  # fp16 and fp32 boxes of one class overlapping this much are the same detection
+FP16_MAX_CONF_DIFF = 0.02
+FP16_MIN_IOU = 0.9
+
+
+def row_problem(r: dict) -> str | None:
+    """Why a benchmark row cannot be used, or None."""
+    if "batch" not in r:
+        return f"failed: {str(r.get('error', ''))[:200]}"
+    if r.get("reduced_by_out_of_memory_to"):
+        return f"out of memory; batch reduced to {r['reduced_by_out_of_memory_to']}"
+    c = r["detections_per_pass"]
+    if max(c) - min(c) > STABLE_SPREAD * max(c):
+        return f"detections changed between identical passes: {c}"
+    return None
+
+
+def select_fastest(results: list[dict], configured: str) -> dict:
+    """Fastest usable row over all precisions, and separately at the configured precision. Ties go to the smaller batch."""
+    usable = [r for r in results if row_problem(r) is None]
+    key = lambda r: (r["frames_per_s"], -r["batch"])  # noqa: E731
+    at = [r for r in usable if r["precision"] == configured]
+    return {
+        "configured_precision": configured,
+        "fastest_overall": max(usable, key=key, default=None),
+        "fastest_at_configured_precision": max(at, key=key, default=None),
+        "excluded": [{"precision": r["precision"], "batch": r.get("batch"), "reason": row_problem(r)}
+                     for r in results if row_problem(r)],
+    }
+
+
+def _iou(a, b) -> float:
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def compare_precisions(ref: list[list], other: list[list], thresholds: dict[int, float],
+                       ref_name: str = "fp32", other_name: str = "fp16") -> dict:
+    """Detections of one model at two precisions on the same frames.
+
+    Boxes of the same class are paired greedily by IoU (>= SAME_OBJECT_IOU). A difference counts as "used" if it changes
+    what the pipeline keeps: a pair on opposite sides of its class threshold, or an unpaired box at or above it.
+    """
+    need(len(ref) == len(other), f"{len(ref)} frames at {ref_name} but {len(other)} at {other_name}")
+    per_class: dict[int, dict] = {}
+    conf_diffs, ious, examples = [], [], []
+    used_diff = frames_diff = 0
+
+    def cls(c):
+        return per_class.setdefault(c, {ref_name: 0, other_name: 0, "paired": 0,
+                                        f"only_{ref_name}": 0, f"only_{other_name}": 0, "threshold_crossings": 0})
+
+    for f, (xs, ys) in enumerate(zip(ref, other)):
+        for d in xs:
+            cls(d.class_id)[ref_name] += 1
+        for d in ys:
+            cls(d.class_id)[other_name] += 1
+        pairs = sorted(((_iou(x.bbox, y.bbox), i, j) for i, x in enumerate(xs) for j, y in enumerate(ys)
+                        if x.class_id == y.class_id), reverse=True)
+        si, sj, found = set(), set(), []
+        for v, i, j in pairs:
+            if v >= SAME_OBJECT_IOU and i not in si and j not in sj:
+                si.add(i), sj.add(j)
+                found.append((v, xs[i], ys[j]))
+        changed = False
+        for v, x, y in found:
+            c = cls(x.class_id)
+            c["paired"] += 1
+            ious.append(v)
+            conf_diffs.append(abs(x.conf - y.conf))
+            thr = thresholds.get(x.class_id, 0.0)
+            if (x.conf >= thr) != (y.conf >= thr):
+                c["threshold_crossings"] += 1
+                used_diff += 1
+                changed = True
+                examples.append({"frame": f, "class_id": x.class_id, ref_name: round(x.conf, 4),
+                                 other_name: round(y.conf, 4), "threshold": thr, "iou": round(v, 3)})
+            if abs(x.conf - y.conf) > FP16_MAX_CONF_DIFF or v < FP16_MIN_IOU:
+                changed = True
+        for name, ds, taken in ((ref_name, xs, si), (other_name, ys, sj)):
+            for k, d in enumerate(ds):
+                if k in taken:
+                    continue
+                changed = True
+                cls(d.class_id)[f"only_{name}"] += 1
+                if d.conf >= thresholds.get(d.class_id, 0.0):
+                    used_diff += 1
+                    examples.append({"frame": f, "class_id": d.class_id, "only_in": name, "conf": round(d.conf, 4),
+                                     "threshold": thresholds.get(d.class_id, 0.0)})
+        frames_diff += changed
+    max_conf = round(max(conf_diffs), 4) if conf_diffs else 0.0
+    min_iou = round(min(ious), 4) if ious else 1.0
+    unpaired = sum(c[f"only_{ref_name}"] + c[f"only_{other_name}"] for c in per_class.values())
+    consistent = used_diff == 0 and max_conf <= FP16_MAX_CONF_DIFF and min_iou >= FP16_MIN_IOU
+    return {
+        "frames": len(ref), "frames_with_differences": int(frames_diff),
+        "differences_in_kept_detections": used_diff, "unpaired_detections": unpaired,
+        "max_confidence_difference": max_conf,
+        "mean_confidence_difference": round(sum(conf_diffs) / len(conf_diffs), 4) if conf_diffs else 0.0,
+        "min_paired_iou": min_iou, "per_class": {str(k): v for k, v in sorted(per_class.items())},
+        "examples": examples[:20],
+        "tolerances": {"same_object_iou": SAME_OBJECT_IOU, "max_confidence_difference": FP16_MAX_CONF_DIFF,
+                       "min_iou": FP16_MIN_IOU},
+        "consistent": consistent,
+        "verdict": (f"{other_name} matches {ref_name} within tolerances on these frames"
+                    + (f"; {unpaired} detection(s) below their class threshold appear at only one precision"
+                       if unpaired else "") if consistent else
+                    f"{other_name} differs from {ref_name}: {used_diff} difference(s) in kept detections, "
+                    f"max confidence difference {max_conf}, min paired IoU {min_iou}"),
+    }
+
+
+def recommend(sel: dict, comparison: dict | None) -> str:
+    best, cur = sel["fastest_overall"], sel["fastest_at_configured_precision"]
+    if best is None or cur is None:
+        return "no recommendation: a usable configuration is missing"
+    if best["precision"] == cur["precision"]:
+        return (f"keep {cur['precision']}; use batch {cur['batch']} ({cur['frames_per_s']} frames/s)")
+    gain = f"{best['precision']} batch {best['batch']} at {best['frames_per_s']} frames/s vs {cur['frames_per_s']}"
+    if not comparison or not comparison.get("consistent"):
+        return (f"stay on {cur['precision']} batch {cur['batch']}: {gain}, but {best['precision']} detections are not "
+                "shown to match (see fp16_consistency)")
+    return (f"{gain}; detections matched on the benchmark frames. This is inference only: before switching, set "
+            f"detector.precision and batch_size in the config yourself and validate again from 'env', since the "
+            f"precision is part of every stage's identity")
+
+
 def do_benchmark(a, cfg, work) -> dict:
     import numpy as np
     import torch
 
     frames = list(sample_frames(a.video, 64))[:64]
     need(len(frames) >= 16, "too few frames for a benchmark")
-    results = []
+    results, outputs = [], {}
     for precision in a.precisions:
         try:
             det = make(cfg, precision=precision)
@@ -201,6 +332,8 @@ def do_benchmark(a, cfg, work) -> dict:
             results.append({"precision": precision, "error": str(e)})
             continue
         det.predict(frames[:2])
+        det.batch_size = 1  # the same batch size for both precisions, so only the precision differs
+        outputs[precision] = det.predict(frames)
         for b in a.batches:
             det.batch_size = b
             torch.cuda.empty_cache()
@@ -224,13 +357,19 @@ def do_benchmark(a, cfg, work) -> dict:
             if det.batch_size != b:
                 break
         del det
-    good = [r for r in results if "batch" in r and not r["reduced_by_out_of_memory_to"]
-            and r["precision"] == cfg.detector.precision]
-    need(good, f"no batch size ran without running out of memory at {cfg.detector.precision}")
-    unstable = [r for r in good if max(r["detections_per_pass"]) - min(r["detections_per_pass"]) > 0.01 * max(r["detections_per_pass"])]
+    configured = cfg.detector.precision
+    mine = [r for r in results if r["precision"] == configured]
+    unstable = [r for r in mine if "batch" in r and (p := row_problem(r)) and p.startswith("detections changed")]
     need(not unstable, f"detections changed between identical passes: {unstable}")
-    return {"frames": len(frames), "resolution": cfg.detector.resolution or "native", "results": results,
-            "fastest": max(good, key=lambda r: r["frames_per_s"])}
+    sel = select_fastest(results, configured)
+    need(sel["fastest_at_configured_precision"], f"no batch size ran without running out of memory at {configured}")
+    thresholds = {k: c.threshold for k, c in cfg.detector.classes.items()}
+    comparison = (compare_precisions(outputs["fp32"], outputs["fp16"], thresholds)
+                  if {"fp32", "fp16"} <= set(outputs) else None)
+    return {"frames": len(frames), "resolution": cfg.detector.resolution or "native", "results": results, **sel,
+            "fp16_consistency": comparison or {"consistent": False, "verdict": "not compared: fp16 or fp32 did not run"},
+            "recommendation": recommend(sel, comparison),
+            "note": "Measured on sampled frames, inference only. The production config is not changed."}
 
 
 def command(a, train_id: str, *extra: str) -> list[str]:
@@ -406,6 +545,17 @@ def report(state: dict, identity: str | None = None) -> str:
         lines += ["", "## GPU inference (measured)", "", "| Precision | Batch | Frames/s | Spread % | Peak VRAM GB |", "|---|---|---|---|---|"]
         lines += [f"| {r['precision']} | {r['batch']} | {r['frames_per_s']} | {r['spread_pct']} | {r['peak_vram_gb']} |"
                   if "batch" in r else f"| {r['precision']} | - | failed: {r['error'][:120]} | - | - |" for r in b["results"]]
+        lines.append("")
+        for label, key in (("Fastest overall", "fastest_overall"),
+                           (f"Fastest at configured precision ({b.get('configured_precision', '?')})",
+                            "fastest_at_configured_precision")):
+            r = b.get(key)
+            if r:
+                lines.append(f"- {label}: {r['precision']} batch {r['batch']}, {r['frames_per_s']} frames/s")
+        if "fp16_consistency" in b:
+            lines.append(f"- fp16 vs fp32 detections: {b['fp16_consistency']['verdict']}")
+        if "recommendation" in b:
+            lines.append(f"- Recommendation: {b['recommendation']} (the config is not changed automatically)")
     f = state.get("full", {}).get("result")
     if f:
         manual = state["full"].get("manual_bogies")

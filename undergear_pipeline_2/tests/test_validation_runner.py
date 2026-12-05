@@ -227,3 +227,133 @@ def test_undetected_class_approval_from_the_command_line(v, monkeypatch, tmp_pat
     assert c["result"]["statistics"] == STATS and c["result"]["classes_never_detected"] == UNDETECTED
     assert c["reviewed_at"] and c["review"] == "mapping confirmed"
     assert "Class IDs not verified" in (root / "validation" / "validation_report.md").read_text()
+
+
+# ------------------------------------------------------------------ benchmark selection and fp16/fp32 comparison
+from undergear_pipeline_2.detection.base import RawDetection  # noqa: E402
+
+T4 = [("fp32", 1, 34.7), ("fp32", 8, 45.9), ("fp16", 1, 51.1), ("fp16", 4, 107.2), ("fp16", 8, 125.4),
+      ("fp16", 16, 125.1), ("fp16", 32, 122.3)]  # measured on the GCP Tesla T4
+
+
+def bench_row(precision, batch, fps, counts=(100, 100, 100, 100), oom=None):
+    return {"precision": precision, "batch": batch, "frames_per_s": fps, "spread_pct": 1.0, "peak_vram_gb": 1.0,
+            "reduced_by_out_of_memory_to": oom, "detections_per_pass": list(counts)}
+
+
+def test_fastest_is_chosen_across_all_precisions_and_separately_at_the_configured_one(v):
+    sel = v.select_fastest([bench_row(*r) for r in T4], "fp32")
+    assert (sel["fastest_overall"]["precision"], sel["fastest_overall"]["batch"]) == ("fp16", 8)
+    assert (sel["fastest_at_configured_precision"]["precision"], sel["fastest_at_configured_precision"]["batch"]) == ("fp32", 8)
+    assert sel["configured_precision"] == "fp32" and sel["excluded"] == []
+    sel = v.select_fastest([bench_row(*r) for r in T4], "fp16")
+    assert sel["fastest_overall"] is sel["fastest_at_configured_precision"]
+
+
+def test_unusable_rows_are_excluded_with_a_reason(v):
+    rows = [bench_row(*r) for r in T4] + [
+        bench_row("fp16", 64, 300.0, counts=(100, 90, 100, 100)),  # fastest, but results changed between passes
+        bench_row("fp16", 128, 400.0, oom=64),
+        {"precision": "fp16", "error": "boom"},
+    ]
+    sel = v.select_fastest(rows, "fp32")
+    assert sel["fastest_overall"]["batch"] == 8 and sel["fastest_overall"]["frames_per_s"] == 125.4
+    reasons = {r["batch"]: r["reason"] for r in sel["excluded"]}
+    assert "changed between identical passes" in reasons[64] and "out of memory" in reasons[128]
+    assert reasons[None].startswith("failed")
+    tie = v.select_fastest([bench_row("fp32", 16, 50.0), bench_row("fp32", 4, 50.0)], "fp32")
+    assert tie["fastest_overall"]["batch"] == 4  # equal speed: the smaller batch
+    assert v.select_fastest([bench_row("fp16", 8, 99.0)], "fp32")["fastest_at_configured_precision"] is None
+
+
+def det(cid, conf, x=0.0, y=0.0, w=100.0):
+    return RawDetection(cid, conf, (x, y, x + w, y + w))
+
+
+THR = {1: 0.5, 5: 0.35}
+
+
+def test_identical_and_near_identical_precisions_are_consistent(v):
+    ref = [[det(5, 0.80), det(1, 0.60, x=300)], [det(5, 0.40, x=50)]]
+    c = v.compare_precisions(ref, [list(f) for f in ref], THR)
+    assert c["consistent"] and c["differences_in_kept_detections"] == 0 and c["frames_with_differences"] == 0
+    assert c["per_class"]["5"] == {"fp32": 2, "fp16": 2, "paired": 2, "only_fp32": 0, "only_fp16": 0,
+                                   "threshold_crossings": 0}
+    near = [[det(5, 0.81, x=1), det(1, 0.595, x=300)], [det(5, 0.41, x=50)]]
+    c = v.compare_precisions(ref, near, THR)
+    assert c["consistent"] and c["max_confidence_difference"] == 0.01 and c["min_paired_iou"] >= 0.9
+    # a low-confidence box seen at one precision only is reported but does not change what the pipeline keeps
+    c = v.compare_precisions(ref, [[*near[0], det(5, 0.25, x=600)], near[1]], THR)
+    assert c["consistent"] and c["unpaired_detections"] == 1 and "below their class threshold" in c["verdict"]
+
+
+def test_meaningful_precision_differences_are_reported(v):
+    ref = [[det(5, 0.36)], [det(1, 0.70)], [det(5, 0.90)], [det(5, 0.90)], [det(5, 0.90)]]
+    other = [[det(5, 0.34)],                # crosses the wheel threshold: kept in fp32, dropped in fp16
+             [],                            # an axle box lost in fp16
+             [det(5, 0.90, x=12)],          # same wheel, box moved (IoU below 0.9)
+             [det(5, 0.86)],                # confidence differs by 0.04
+             [det(1, 0.90)]]                # same box, other class: two unpaired detections
+    c = v.compare_precisions(ref, other, THR)
+    assert not c["consistent"] and "differs" in c["verdict"]
+    assert c["frames_with_differences"] == 5
+    assert c["differences_in_kept_detections"] == 4  # crossing, lost axle box, and both sides of the class change
+    assert c["per_class"]["5"]["threshold_crossings"] == 1 and c["per_class"]["1"]["only_fp32"] == 1
+    assert c["min_paired_iou"] < 0.9 and c["max_confidence_difference"] == 0.04
+    assert {"frame": 0, "class_id": 5, "fp32": 0.36, "fp16": 0.34, "threshold": 0.35, "iou": 1.0} in c["examples"]
+    with pytest.raises(v.Fail, match="frames"):
+        v.compare_precisions(ref, other[:2], THR)
+
+
+def test_recommendation_never_switches_precision_by_itself(v):
+    sel = v.select_fastest([bench_row(*r) for r in T4], "fp32")
+    good, bad = {"consistent": True}, {"consistent": False}
+    assert v.recommend(sel, bad).startswith("stay on fp32 batch 8") and "not shown to match" in v.recommend(sel, bad)
+    assert v.recommend(sel, None).startswith("stay on fp32")
+    text = v.recommend(sel, good)
+    assert "fp16 batch 8 at 125.4 frames/s vs 45.9" in text and "validate again from 'env'" in text
+    only32 = v.select_fastest([bench_row("fp32", 8, 45.9)], "fp32")
+    assert v.recommend(only32, None) == "keep fp32; use batch 8 (45.9 frames/s)"
+
+
+def test_benchmark_stage_with_a_simulated_gpu(v, monkeypatch, tmp_path):
+    """do_benchmark end to end with a fake detector and clock: no GPU, model or video."""
+    import types
+
+    import torch
+
+    from undergear_pipeline_2.config.schema import load_config
+
+    clock = [0.0]
+    monkeypatch.setattr(v.time, "perf_counter", lambda: clock[0])
+    for name in ("empty_cache", "reset_peak_memory_stats"):
+        monkeypatch.setattr(torch.cuda, name, lambda: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 2e9)
+    frames = [(i, None) for i in range(20)]
+    monkeypatch.setattr(v, "sample_frames", lambda video, n: iter(frames))
+
+    class FakeDet:
+        def __init__(self, precision):
+            self.precision, self.batch_size = precision, 1
+
+        def predict(self, fs):
+            per_frame = 0.02 if self.precision == "fp32" else 0.006
+            clock[0] += 0.01 + per_frame * len(fs)  # fixed cost per call: bigger batches are faster
+            conf = 0.80 if self.precision == "fp32" else 0.79
+            return [[det(5, conf, x=10 * i)] for i, _ in fs]
+
+    built = []
+    monkeypatch.setattr(v, "make", lambda cfg, precision: built.append(precision) or FakeDet(precision))
+    monkeypatch.setenv("UNDERGEAR_DATA_ROOT", str(tmp_path))
+    cfg = load_config(SCRIPTS.parent / "config" / "gcp_gpu.yaml", {"checkpoint": str(tmp_path / "w.pt")})
+    assert cfg.detector.precision == "fp32"
+    a = types.SimpleNamespace(video="x", precisions=["fp32", "fp16"], batches=[1, 4, 8])
+    out = v.do_benchmark(a, cfg, tmp_path)
+    assert built == ["fp32", "fp16"] and len(out["results"]) == 6
+    assert (out["fastest_overall"]["precision"], out["fastest_overall"]["batch"]) == ("fp16", 8)
+    assert (out["fastest_at_configured_precision"]["precision"], out["fastest_at_configured_precision"]["batch"]) == ("fp32", 8)
+    assert out["fp16_consistency"]["consistent"] and out["fp16_consistency"]["frames"] == 20
+    assert "validate again" in out["recommendation"] and "not changed" in out["note"]
+    text = v.report({"benchmark": {"status": "PASS", "identity": "A", "result": out}}, "A")
+    assert "Fastest overall: fp16 batch 8" in text and "Fastest at configured precision (fp32): fp32 batch 8" in text
+    assert "fp16 vs fp32 detections: fp16 matches fp32" in text

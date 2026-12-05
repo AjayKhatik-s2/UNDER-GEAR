@@ -32,6 +32,8 @@ MUTANTS = [  # file, original text, broken text
     ("scripts/validate_gcp.py", "need(mapping == EXPECTED_CLASSES,", "need(True,"),
     ("scripts/validate_gcp.py", 'need(res.get("statistics"),', "need(True,"),
     ("scripts/validate_gcp.py", "need(sorted(set(accept_undetected or [])) == missing,", "need(True,"),
+    ("scripts/validate_gcp.py", 'at = [r for r in usable if r["precision"] == configured]', "at = usable"),
+    ("scripts/validate_gcp.py", "if (x.conf >= thr) != (y.conf >= thr):", "if False:"),
 ]
 
 

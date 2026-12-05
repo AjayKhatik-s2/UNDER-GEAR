@@ -62,7 +62,10 @@ as not verified in the report, never as detected.
 $V benchmark --video $VIDEO
 ```
 Measures speed, spread, VRAM and repeatability for batch sizes 1 to 32 in fp32 and fp16. After out-of-memory the batch is
-halved and retried. Put the fastest batch size into `config/gcp_gpu.yaml`.
+halved and retried. The result names the fastest setting overall and the fastest at the configured precision, and
+compares fp16 with fp32 detections on the same frames (`fp16_consistency`). Nothing is changed automatically: put the
+batch size at the configured precision into `config/gcp_gpu.yaml`. Switch precision only if `fp16_consistency` says the
+detections match, and then validate again from stage 1, since precision is part of every stage's identity.
 
 ### [ ] 5. Short segment (a person decides)
 ```bash
