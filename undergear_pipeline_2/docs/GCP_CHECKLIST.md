@@ -53,6 +53,10 @@ If the mapping is wrong or unclear, reject it and go no further. Approval is ref
 review with the same video, checkpoint and settings, the configured mapping is exactly the one above, and every class has
 detections. The stage's statistics are kept; the approved mapping, your note and `reviewed_at` (UTC) are added.
 
+If some classes had no detections, approval says which. To approve the mapping anyway, name exactly those IDs:
+`$V classes --video $VIDEO --approve "..." --accept-undetected 3,4`. They are stored as `unverified_classes` and listed
+as not verified in the report, never as detected.
+
 ### [ ] 4. Inference benchmark
 ```bash
 $V benchmark --video $VIDEO

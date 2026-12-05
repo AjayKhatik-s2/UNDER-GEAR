@@ -31,6 +31,7 @@ MUTANTS = [  # file, original text, broken text
     ("detection/rfdetr_detector.py", 'if requested == "auto" or allow_cpu:', "if True:"),
     ("scripts/validate_gcp.py", "need(mapping == EXPECTED_CLASSES,", "need(True,"),
     ("scripts/validate_gcp.py", 'need(res.get("statistics"),', "need(True,"),
+    ("scripts/validate_gcp.py", "need(sorted(set(accept_undetected or [])) == missing,", "need(True,"),
 ]
 
 

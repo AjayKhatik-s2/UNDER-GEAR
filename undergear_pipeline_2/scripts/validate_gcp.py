@@ -7,6 +7,7 @@ STAGE, in order: env checkpoint classes benchmark short full outputs. `report` p
 classes, short and full end as NEEDS_REVIEW until a person has looked at the results:
     python scripts/validate_gcp.py classes --video VIDEO --approve "all five sheets show the right part"
     python scripts/validate_gcp.py full --video VIDEO --approve "watched video" --manual-bogies 24
+Classes with no detections can only be approved by naming them, e.g. --accept-undetected 3,4; they stay unverified.
 Use --reject "reason" if they are wrong. Results: $UNDERGEAR_DATA_ROOT/validation/
 """
 from __future__ import annotations
@@ -57,10 +58,17 @@ def gate(state: dict, stage: str, identity: str) -> str | None:
     return None
 
 
+def undetected_ids(result: dict) -> list[int]:
+    """Raw class IDs the class check never saw; stored as entries like '3 (small_spring)'."""
+    return sorted(int(str(x).split()[0]) for x in result.get("classes_never_detected") or [])
+
+
 def review(state: dict, stage: str, identity: str, approve: str | None, reject: str | None, manual: int | None,
-           mapping: dict | None = None, now: str | None = None) -> dict:
+           mapping: dict | None = None, now: str | None = None, accept_undetected: list[int] | None = None) -> dict:
     """Record a person's verdict on a stage that is waiting for it. The stage's own results are kept unchanged."""
     need((approve is None) != (reject is None), "give exactly one of --approve or --reject")
+    need(accept_undetected is None or (stage == "classes" and approve is not None),
+         "--accept-undetected only goes with 'classes --approve'")
     verdict = (approve if reject is None else reject).strip()
     need(verdict, "--approve and --reject need a short description of what was checked")
     r = state.get(stage)
@@ -72,9 +80,16 @@ def review(state: dict, stage: str, identity: str, approve: str | None, reject: 
         need(mapping == EXPECTED_CLASSES, f"config class mapping is {mapping}, expected {EXPECTED_CLASSES}; not approved")
         res = r.get("result") or {}
         need(res.get("statistics"), "the class check holds no detection statistics; run the classes stage again")
-        need(not res.get("classes_never_detected"),
-             f"classes never detected, so their sheets cannot have been checked: {res.get('classes_never_detected')}")
+        missing = undetected_ids(res)
+        if missing:
+            ids = ",".join(map(str, missing))
+            need(accept_undetected is not None,
+                 f"classes never detected, so their sheets cannot have been checked: {res['classes_never_detected']}. "
+                 f"To approve the mapping anyway and keep them marked unverified, add --accept-undetected {ids}")
+        need(sorted(set(accept_undetected or [])) == missing,
+             f"--accept-undetected must name exactly the undetected class IDs {missing}, got {accept_undetected}")
         extra["approved_class_mapping"] = {str(k): v for k, v in sorted(mapping.items())}
+        extra["unverified_classes"] = {str(k): mapping[k] for k in missing}
     if stage == "full" and approve is not None:
         need(manual is not None, "approving 'full' needs --manual-bogies N, counted by eye in the original video")
     return {**r, **extra, "status": "FAIL" if reject is not None else "PASS", "review": verdict,
@@ -381,6 +396,11 @@ def report(state: dict, identity: str | None = None) -> str:
         lines.append(f"| {s} | {status} | {r.get('time', '-')} | {note} |")
         if status != "PASS":
             blockers.append(f"{s}: {status}" + (f" ({note})" if note else ""))
+    unverified = state.get("classes", {}).get("unverified_classes") or {}
+    if unverified:
+        lines += ["", "## Class IDs not verified", "",
+                  *[f"- {k} {n}: no detections in the class check; mapping approved by a person, detection unverified"
+                    for k, n in unverified.items()]]
     b = state.get("benchmark", {}).get("result")
     if b:
         lines += ["", "## GPU inference (measured)", "", "| Precision | Batch | Frames/s | Spread % | Peak VRAM GB |", "|---|---|---|---|---|"]
@@ -397,7 +417,8 @@ def report(state: dict, identity: str | None = None) -> str:
         if manual is not None and manual != f["confirmed_bogies"]:
             blockers.append(f"confirmed bogies ({f['confirmed_bogies']}) differ from the manual count ({manual})")
     lines += ["", "## Remaining blockers", "", *([f"- {x}" for x in blockers] or ["- none"]), "",
-              "Validated on GCP: " + ("YES" if not blockers else "NO")]
+              "Validated on GCP: " + ("NO" if blockers else "YES" + (
+                  f" (class IDs {', '.join(unverified)} never detected: unverified)" if unverified else ""))]
     return "\n".join(lines) + "\n"
 
 
@@ -410,6 +431,8 @@ def main(argv=None) -> int:
     ap.add_argument("--approve")
     ap.add_argument("--reject")
     ap.add_argument("--manual-bogies", type=int)
+    ap.add_argument("--accept-undetected", type=lambda s: [int(x) for x in s.split(",") if x.strip()],
+                    help="with 'classes --approve': comma-separated class IDs that had no detections; kept unverified")
     ap.add_argument("--start", type=float, default=5.0, help="start of the short segment, seconds")
     ap.add_argument("--seconds", type=float, default=15.0, help="length of the short segment")
     ap.add_argument("--batches", type=int, nargs="+", default=[1, 4, 8, 16, 32])
@@ -453,7 +476,7 @@ def main(argv=None) -> int:
         need(not blocked, blocked)
         if a.approve is not None or a.reject is not None:
             state[a.stage] = review(state, a.stage, identity, a.approve, a.reject, a.manual_bogies,
-                                    {k: c.name for k, c in d.classes.items()}, now)
+                                    {k: c.name for k, c in d.classes.items()}, now, a.accept_undetected)
             write_json(store, state)
             publish(identity)
             print(f"{a.stage}: {state[a.stage]['status']}")

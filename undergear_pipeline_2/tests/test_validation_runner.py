@@ -110,7 +110,7 @@ def test_class_approval_needs_a_valid_waiting_class_check(v):
              (class_check(statistics=[]), "no detection statistics"),
              ({**class_check(), "classes": {k: x for k, x in class_check()["classes"].items() if k != "result"}},
               "no detection statistics"),
-             (class_check(classes_never_detected=["4 (occulated_spring)"]), "never detected")]
+             (class_check(classes_never_detected=["4 (occulated_spring)"]), "--accept-undetected 4")]
     for state, why in cases:
         with pytest.raises(v.Fail, match=why):
             v.review(state, "classes", "A", "ok", None, None, good, "T")
@@ -153,3 +153,77 @@ def test_class_approval_from_the_command_line(v, monkeypatch, tmp_path, capsys):
     assert "all five sheets correct" in (root / "validation" / "validation_report.md").read_text()
     assert v.main(["classes", *base, "--approve", "again"]) == 1  # a PASS cannot be approved twice
     assert v.main(["benchmark", *base]) == 0 and ran == [1, 2]
+
+
+UNDETECTED = ["3 (small_spring)", "4 (occulated_spring)"]  # what the GCP class check reported
+
+
+def test_undetected_classes_can_be_approved_only_by_naming_them_and_stay_unverified(v):
+    good = dict(v.EXPECTED_CLASSES)
+    state = class_check(classes_never_detected=UNDETECTED)
+    with pytest.raises(v.Fail, match="--accept-undetected 3,4"):  # never silently
+        v.review(state, "classes", "A", "ok", None, None, good, "T")
+    for wrong in ([3], [4], [3, 4, 5], [], [2, 3]):
+        with pytest.raises(v.Fail, match=r"exactly the undetected class IDs \[3, 4\]"):
+            v.review(state, "classes", "A", "ok", None, None, good, "T", wrong)
+    r = v.review(state, "classes", "A", "sheets 1, 2, 5 correct; mapping confirmed", None, None, good, "T2", [4, 3])
+    assert r["status"] == "PASS" and r["reviewed_at"] == "T2" and r["review"].startswith("sheets 1, 2, 5")
+    assert r["unverified_classes"] == {"3": "small_spring", "4": "occulated_spring"}
+    assert r["approved_class_mapping"]["3"] == "small_spring"
+    assert r["result"] == state["classes"]["result"]  # statistics and the undetected list are untouched
+    assert r["result"]["classes_never_detected"] == UNDETECTED
+
+
+def test_the_override_keeps_every_other_class_check(v):
+    good = dict(v.EXPECTED_CLASSES)
+    swapped = {**good, 3: "occulated_spring", 4: "small_spring"}
+    with pytest.raises(v.Fail, match="not approved"):
+        v.review(class_check(classes_never_detected=UNDETECTED), "classes", "A", "ok", None, None, swapped, "T", [3, 4])
+    with pytest.raises(v.Fail, match="changed"):
+        v.review(class_check("B", classes_never_detected=UNDETECTED), "classes", "A", "ok", None, None, good, "T", [3, 4])
+    with pytest.raises(v.Fail, match="no detection statistics"):
+        v.review(class_check(statistics=[], classes_never_detected=UNDETECTED), "classes", "A", "ok", None, None, good,
+                 "T", [3, 4])
+    with pytest.raises(v.Fail, match="exactly"):  # nothing undetected, so nothing may be waived
+        v.review(class_check(), "classes", "A", "ok", None, None, good, "T", [3])
+    with pytest.raises(v.Fail, match="only goes with"):
+        v.review(class_check(classes_never_detected=UNDETECTED), "classes", "A", None, "bad", None, good, "T", [3, 4])
+    with pytest.raises(v.Fail, match="only goes with"):
+        v.review({"full": {"status": "NEEDS_REVIEW", "identity": "A"}}, "full", "A", "ok", None, 3, good, "T", [3])
+    assert v.review(class_check(), "classes", "A", "ok", None, None, good, "T")["unverified_classes"] == {}
+
+
+def test_report_keeps_unverified_classes_visible(v):
+    state = passed(*v.STAGES)
+    state["classes"]["unverified_classes"] = {"3": "small_spring", "4": "occulated_spring"}
+    text = v.report(state, "A")
+    assert "## Class IDs not verified" in text and "- 3 small_spring: no detections" in text
+    assert "Validated on GCP: YES (class IDs 3, 4 never detected: unverified)" in text
+
+
+def test_undetected_class_approval_from_the_command_line(v, monkeypatch, tmp_path, capsys):
+    import json
+
+    root = tmp_path / "data"
+    video, ckpt = tmp_path / "train.mov", tmp_path / "w.pt"
+    video.write_bytes(b"video bytes")
+    ckpt.write_bytes(b"checkpoint bytes")
+    monkeypatch.setenv("UNDERGEAR_DATA_ROOT", str(root))
+    monkeypatch.setattr(v, "on_gcp", lambda: True)
+    monkeypatch.setattr(v, "do_env", lambda a, cfg, work: {"gpu": "fake"})
+    monkeypatch.setattr(v, "do_checkpoint", lambda a, cfg, work: {"variant": "fake"})
+    monkeypatch.setattr(v, "do_classes", lambda a, cfg, work: {
+        "statistics": STATS, "classes_never_detected": UNDETECTED, "look_at": "x"})
+    base = ["--video", str(video), "--checkpoint", str(ckpt), "--config", str(SCRIPTS.parent / "config" / "default.yaml")]
+    for stage in ("env", "checkpoint", "classes"):
+        assert v.main([stage, *base]) == 0
+    capsys.readouterr()
+    assert v.main(["classes", *base, "--approve", "mapping confirmed"]) == 1
+    assert "--accept-undetected 3,4" in capsys.readouterr().err
+    assert v.main(["classes", *base, "--approve", "mapping confirmed", "--accept-undetected", "3"]) == 1
+    assert v.main(["classes", *base, "--approve", "mapping confirmed", "--accept-undetected", "3,4"]) == 0
+    c = json.loads((root / "validation" / "validation_state.json").read_text())["classes"]
+    assert c["status"] == "PASS" and c["unverified_classes"] == {"3": "small_spring", "4": "occulated_spring"}
+    assert c["result"]["statistics"] == STATS and c["result"]["classes_never_detected"] == UNDETECTED
+    assert c["reviewed_at"] and c["review"] == "mapping confirmed"
+    assert "Class IDs not verified" in (root / "validation" / "validation_report.md").read_text()
