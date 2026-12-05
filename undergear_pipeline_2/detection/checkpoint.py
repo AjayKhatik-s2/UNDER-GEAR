@@ -153,11 +153,46 @@ def check_resolution(res: int, spec: dict) -> None:
         raise CheckpointError(f"resolution {res} must be a positive multiple of {block} for this variant")
 
 
-def verify_loaded(loaded: dict, original: dict) -> None:
-    """rfdetr loads with strict=False, so prove that every weight really arrived."""
+KP_MASK = "_kp_active_mask"
+
+
+def schema_buffers(net, original: dict) -> dict:
+    """Keypoint masks that the model rebuilt itself because the checkpoint predates them.
+
+    rfdetr >= 1.12 registers `_kp_active_mask`, a persistent bool buffer computed only from `num_keypoints_per_class`.
+    Detection checkpoints written before that have no such key. A mask is returned here only if all of these hold:
+    the checkpoint lacks it, the model is detection-only (empty keypoint schema, so the mask is an empty tensor that
+    holds nothing), and rfdetr's own constructor recreates exactly the model's buffer. Everything else stays a failure.
+    """
+    out = {}
+    for name, module in getattr(net, "named_modules", lambda: [])():
+        key = f"{name}.{KP_MASK}" if name else KP_MASK
+        make = getattr(type(module), "_create_kp_active_mask", None)
+        held = getattr(module, "_buffers", {}).get(KP_MASK)
+        schema = list(getattr(module, "num_keypoints_per_class", None) or [])
+        if key in original or make is None or held is None or schema:
+            continue
+        expected = make(schema)
+        if expected.numel() == 0 and same_tensor(held, expected):
+            out[key] = expected
+    return out
+
+
+def same_tensor(a, b) -> bool:
     import torch
 
-    missing = sorted(set(loaded) - set(original))
+    return a.dtype == b.dtype and a.shape == b.shape and torch.equal(a.detach().cpu(), b.detach().cpu())
+
+
+def verify_loaded(loaded: dict, original: dict, rebuilt: dict | None = None) -> list[str]:
+    """rfdetr loads with strict=False, so prove that every weight really arrived.
+
+    `rebuilt` (from `schema_buffers`) lists the only keys the checkpoint may lack. Returns those that were used.
+    """
+    import torch
+
+    rebuilt = {k: v for k, v in (rebuilt or {}).items() if k in loaded and same_tensor(loaded[k], v)}
+    missing = sorted(set(loaded) - set(original) - set(rebuilt))
     unexpected = sorted(set(original) - set(loaded))
     differing = [
         k for k in set(loaded) & set(original)
@@ -170,3 +205,4 @@ def verify_loaded(loaded: dict, original: dict) -> None:
             f"missing={missing[:5]} ({len(missing)}), unexpected={unexpected[:5]} ({len(unexpected)}), "
             f"differing={sorted(differing)[:5]} ({len(differing)})"
         )
+    return sorted(rebuilt)

@@ -26,6 +26,8 @@ MUTANTS = [  # file, original text, broken text
     ("input/video.py", 'yield Frame(j, j / info.fps, None, "DECODE_FAILED")\n            pending', "pass\n            pending"),
     ("validation/outputs.py", "if n != frames:", "if False:"),
     ("detection/checkpoint.py", "if missing or unexpected or differing:", "if False:"),
+    ("detection/checkpoint.py", "if expected.numel() == 0 and same_tensor(held, expected):", "if True:"),
+    ("detection/checkpoint.py", ".items() if k in loaded and same_tensor(loaded[k], v)}", ".items()}"),
     ("detection/rfdetr_detector.py", 'if requested == "auto" or allow_cpu:', "if True:"),
 ]
 

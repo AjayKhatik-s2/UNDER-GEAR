@@ -127,14 +127,17 @@ def do_checkpoint(a, cfg, work) -> dict:
     det = make(cfg, precision="fp32")
     net = det.predictor.model.model
     original = ck.state_dict_of(ck.load_raw(Path(cfg.checkpoint)))
-    net.load_state_dict(original, strict=True)  # raises on any missing or unexpected key or shape
+    # Only an empty keypoint mask that the checkpoint predates may be supplied; any other gap still fails strictly.
+    rebuilt = ck.schema_buffers(net, original)
+    net.load_state_dict({**original, **rebuilt}, strict=True)  # raises on any missing or unexpected key or shape
     torch.cuda.reset_peak_memory_stats()
     det.predict([(0, np.full((720, 1280, 3), 114, np.uint8))])
     devices = {str(p.device) for p in net.parameters()}
     need(all(d.startswith("cuda") for d in devices), f"parameters are on {devices}")
     peak = torch.cuda.max_memory_allocated()
     need(peak > 0, "the forward pass used no GPU memory")
-    return {"variant": det.variant, "tensors_strictly_loaded": len(original), "parameter_devices": sorted(devices),
+    return {"variant": det.variant, "tensors_strictly_loaded": len(original), "schema_buffers_rebuilt": sorted(rebuilt),
+            "parameter_devices": sorted(devices),
             "peak_vram_gb": round(peak / 1e9, 2), "checkpoint": det.info.to_dict()}
 
 

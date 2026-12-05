@@ -88,6 +88,100 @@ def test_verify_loaded_catches_silent_skips():
             ck.verify_loaded(other, sd)
 
 
+def kp_mask(schema):
+    """Copy of rfdetr 1.12.1 LWDETR._create_kp_active_mask."""
+    if not schema:
+        return torch.zeros(0, 0, dtype=torch.bool)
+    m = torch.zeros(len(schema), max(schema), dtype=torch.bool)
+    for i, n in enumerate(schema):
+        m[i, :n] = True
+    return m
+
+
+class FakeNet(torch.nn.Module):
+    """Like rfdetr 1.12.1 LWDETR: holds the file's tensors plus a mask buffer the constructor derives from the schema."""
+
+    _create_kp_active_mask = staticmethod(kp_mask)
+
+    def __init__(self, sd=None, schema=(), head=True):
+        super().__init__()
+        self.sd = dict(sd or {})
+        self.num_keypoints_per_class = list(schema)
+        self.head = torch.nn.Linear(2, 2) if head else None
+        self.register_buffer("_kp_active_mask", kp_mask(self.num_keypoints_per_class))
+
+    def state_dict(self, *a, **kw):
+        return {**self.sd, **super().state_dict(*a, **kw)}
+
+
+def legacy(net):
+    """The model's weights as a checkpoint written before rfdetr had keypoint masks."""
+    return {k: v.clone() for k, v in net.state_dict().items() if not k.endswith("_kp_active_mask")}
+
+
+@pytest.mark.parametrize("wrap", [False, True])
+def test_checkpoint_predating_the_keypoint_mask_still_loads_exactly(wrap):
+    net = FakeNet()
+    model = torch.nn.Sequential(net) if wrap else net
+    key = "0._kp_active_mask" if wrap else "_kp_active_mask"
+    original = legacy(model)
+    assert key in model.state_dict() and key not in original
+    rebuilt = ck.schema_buffers(model, original)
+    assert list(rebuilt) == [key] and rebuilt[key].shape == (0, 0) and rebuilt[key].dtype == torch.bool
+    assert ck.verify_loaded(model.state_dict(), original, rebuilt) == [key]
+    with pytest.raises(ck.CheckpointError, match="missing"):  # nothing is exempt without the proof
+        ck.verify_loaded(model.state_dict(), original)
+    torch.nn.Module.load_state_dict(model, {**original, **rebuilt}, strict=True)  # what validate_gcp.py does
+    with pytest.raises(RuntimeError, match="_kp_active_mask"):  # the reported GCP error, reproduced
+        torch.nn.Module.load_state_dict(model, original, strict=True)
+
+
+def test_a_missing_trainable_weight_still_fails_next_to_the_mask():
+    net = FakeNet()
+    original = legacy(net)
+    del original["head.weight"]
+    with pytest.raises(ck.CheckpointError, match=r"missing=\['head.weight'\] \(1\)"):
+        ck.verify_loaded(net.state_dict(), original, ck.schema_buffers(net, original))
+    with pytest.raises(RuntimeError, match="head.weight"):
+        torch.nn.Module.load_state_dict(net, {**original, **ck.schema_buffers(net, original)}, strict=True)
+
+
+def test_only_a_provably_empty_rebuilt_mask_is_accepted():
+    # a keypoint model: its mask carries the schema, so a checkpoint without it is not accepted
+    net = FakeNet(schema=[3, 1])
+    original = legacy(net)
+    assert ck.schema_buffers(net, original) == {}
+    with pytest.raises(ck.CheckpointError, match="_kp_active_mask"):
+        ck.verify_loaded(net.state_dict(), original, ck.schema_buffers(net, original))
+    # a mask that differs from what the schema produces
+    net = FakeNet()
+    net._kp_active_mask = torch.zeros(1, 1, dtype=torch.bool)
+    assert ck.schema_buffers(net, legacy(net)) == {}
+    # a caller-supplied value that the model does not actually hold
+    net = FakeNet()
+    with pytest.raises(ck.CheckpointError, match="missing"):
+        ck.verify_loaded(net.state_dict(), legacy(net), {"_kp_active_mask": torch.zeros(0, 0)})  # float, not bool
+    # a trainable parameter that merely has the same name is not a schema buffer
+    net = FakeNet()
+    net.extra = torch.nn.Module()
+    net.extra._kp_active_mask = torch.nn.Parameter(torch.zeros(0, 0))
+    original = legacy(net)
+    assert "extra._kp_active_mask" not in ck.schema_buffers(net, original)
+    with pytest.raises(ck.CheckpointError, match="extra._kp_active_mask"):
+        ck.verify_loaded(net.state_dict(), original, ck.schema_buffers(net, original))
+    # a mask the checkpoint does contain is compared like any other tensor
+    net = FakeNet()
+    original = {**legacy(net), "_kp_active_mask": torch.ones(0, 0, dtype=torch.bool)}
+    assert ck.schema_buffers(net, original) == {}
+    ck.verify_loaded(net.state_dict(), original)
+
+
+def test_adapter_refuses_a_keypoint_model_without_its_mask(adapter, monkeypatch):
+    monkeypatch.setattr(FakeRFDETR, "kp_schema", [2])
+    with pytest.raises(ck.CheckpointError, match="_kp_active_mask"):
+        adapter()
+
+
 # ---------------------------------------------------------------- device choice and adapter, all mocked
 def fake_torch(gpus):
     return types.SimpleNamespace(cuda=types.SimpleNamespace(is_available=lambda: gpus > 0, device_count=lambda: gpus))
@@ -117,12 +211,14 @@ class FakeRFDETR:
         patch_size=16, positional_encoding_size=32, hidden_dim=256, dec_layers=3, encoder="dinov2_windowed_small",
         num_windows=2).items()})
 
+    kp_schema: list = []
+
     def __init__(self, pretrain_weights, num_classes, device):
         sd = torch.load(pretrain_weights, weights_only=True)["model"]
         if self.corrupt:
             sd["class_embed.bias"] = sd["class_embed.bias"] + 1
         self.kw = (num_classes, device)
-        self.model = types.SimpleNamespace(model=types.SimpleNamespace(state_dict=lambda: sd))
+        self.model = types.SimpleNamespace(model=FakeNet(sd, self.kp_schema, head=False))
 
     def predict(self, images, **kw):
         type(self).calls.append((len(images), kw))

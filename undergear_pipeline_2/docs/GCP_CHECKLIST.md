@@ -31,6 +31,8 @@ $V checkpoint --video $VIDEO
 UNDERGEAR_CHECKPOINT=/mnt/undergear/weights/weights_wheel.pt python -m pytest tests/test_gpu.py -m gpu -v
 ```
 Builds RF-DETR Small, loads `weights_wheel.pt` with `strict=True`, compares every tensor and runs a CUDA forward pass.
+The checkpoint predates rfdetr's `_kp_active_mask` buffer. That one key is accepted only if the model's copy is the empty
+mask of a detection-only model; the report lists it under `schema_buffers_rebuilt`. Any other missing key still fails.
 **If this fails, stop.** Send the message; do not disable the check. If only the `fp16` GPU test fails, stay on `fp32`.
 
 ### [ ] 3. Class IDs (a person decides)

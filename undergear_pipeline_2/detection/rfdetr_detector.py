@@ -58,7 +58,10 @@ class RFDETRDetector:
         model = getattr(rfdetr, self.variant)(
             pretrain_weights=str(path), num_classes=self.info.num_classes, device=self.device
         )
-        ck.verify_loaded(model.model.model.state_dict(), ck.state_dict_of(raw))
+        net, original = model.model.model, ck.state_dict_of(raw)
+        rebuilt = ck.verify_loaded(net.state_dict(), original, ck.schema_buffers(net, original))
+        if rebuilt:
+            log.info("checkpoint predates %s; using the model's own empty detection-only value", rebuilt)
         # fp16 uses the package's own predictor snapshot; compile=False keeps the batch size flexible.
         self.predictor = model
         if cfg.precision == "fp16":
